@@ -1,0 +1,228 @@
+project:
+  name: aggressor_signed_volume_profile
+  version: 1
+
+source:
+  venue: binance
+  market: futures_um
+  symbol: BTCUSDT
+  data_type: aggTrades
+  archive_prefix: "https://data.binance.vision/?prefix=data/futures/um/monthly/aggTrades/BTCUSDT/"
+  expected_min_timestamp_utc: "2021-06-14T06:04:10.000Z"
+  verify_checksums: true
+  # Raw archives are NOT retained (FR-A/FR-B). The Bronze layer is the permanent, lossless
+  # substitute for the archive; the manifest records checksums/versions for provenance.
+  preserve_raw_archives: false
+  detect_archive_replacements: true
+
+storage:
+  scratch_dir: "data/scratch"
+  storage_budget_gb: 200
+  safety_reserve_gb: 10
+  # Tiers that must be treated as permanent vs. ephemeral/rebuildable (FR-B).
+  permanent_tiers:
+    - data/manifests
+    - data/bronze
+    - data/candles
+    - data/features
+    - data/labels
+    - data/datasets
+    - models
+    - reports
+  ephemeral_tiers:
+    - data/scratch
+    - data/silver
+
+time:
+  timezone: UTC
+  candle_interval_ms: 300000
+  candle_close_grace_ms: 1000
+  maximum_entry_delay_ms: 10000
+
+ingestion:
+  chunk_rows: 2000000
+  sort_keys:
+    - transact_time_ms
+    - agg_trade_id
+  exact_duplicate_policy: drop_and_log
+  conflicting_duplicate_policy: fail
+  missing_candle_policy: invalidate
+  incomplete_first_candle_policy: invalidate
+  incomplete_last_candle_policy: invalidate
+
+footprint:
+  anchor: candle_open
+  coordinate: log_basis_points
+  number_of_bins: 65
+  range_quantile: 0.995
+  range_rounding_bps: 1.0
+  channels:
+    - normalized_total_quote_volume
+    - normalized_delta_quote_volume
+  clip_overflow_to_edge_buckets: true
+  store_overflow_fractions: true
+  epsilon: 1.0e-12
+
+rolling:
+  minimum_warmup_candles: 128
+  volume_half_life: 64
+  record_count_half_life: 64
+  volatility_short_half_life: 16
+  volatility_long_half_life: 64
+  sigma_floor: 1.0e-7
+
+scalars:
+  features:
+    - volume_surprise
+    - delta_ratio
+    - aggregate_record_count_surprise
+    - return_open_close_scaled
+    - range_scaled
+    - signed_body_to_range
+    - close_location_centered
+    - vwap_offset_scaled
+    - lower_overflow_fraction
+    - upper_overflow_fraction
+    - volatility_ratio_short_long
+    - momentum_4_scaled
+    - momentum_12_scaled
+    - momentum_48_scaled
+    - time_of_day_sin
+    - time_of_day_cos
+  robust_scaling: true
+  clip_min: -8.0
+  clip_max: 8.0
+
+labels:
+  type: volatility_adjusted_triple_barrier
+  class_order:
+    - DOWN
+    - NEUTRAL
+    - UP
+  horizon_candles: 12
+  barrier_multiplier: 1.0
+  edge_buffer_bps: 2.0
+  entry_latency_ms: 500
+  use_trade_path: true
+  tie_breaker:
+    - transact_time_ms
+    - agg_trade_id
+
+funding:
+  # Historical funding ingestion (FR-F) is added in Milestone 7. Until then, reports must
+  # state explicitly that funding is not historically reconstructed.
+  historical_ingestion_enabled: false
+  conservative_allowance_bps: 1.0
+
+costs:
+  fee_entry_bps: REQUIRED
+  fee_exit_bps: REQUIRED
+  half_spread_entry_bps: REQUIRED
+  half_spread_exit_bps: REQUIRED
+  market_impact_entry_bps: REQUIRED
+  market_impact_exit_bps: REQUIRED
+  funding_allowance_bps: REQUIRED
+
+dataset:
+  primary_sequence_length: 32
+  sequence_length_experiments:
+    - 8
+    - 16
+    - 32
+    - 64
+  training_stride: 1
+  reject_sequences_with_invalid_candles: true
+
+splits:
+  strategy: expanding_walk_forward
+  minimum_training_months: 18
+  inner_calibration_months: 2   # FR-D: fit -> inner-calibration -> purge -> outer-evaluation
+  validation_months: 3
+  step_months: 3
+  final_test_months: 12
+  purge_by_actual_label_end_time: true
+  strict_feature_embargo_candles: 0
+  strict_stress_test_embargo_candles: 31
+
+model:
+  profile_channels: 2
+  price_bins: 65
+  cnn:
+    conv1_out: 16
+    conv1_kernel: 5
+    conv1_stride: 1
+    conv2_out: 32
+    conv2_kernel: 3
+    conv2_stride: 2
+    conv3_out: 64
+    conv3_kernel: 3
+    conv3_stride: 2
+    adaptive_pool_width: 8
+    embedding_size: 64
+    activation: GELU
+    normalization: GroupNorm
+  scalar_encoder:
+    output_size: 16
+  gru:
+    hidden_size: 64
+    layers: 1
+    bidirectional: false
+  latest_token_skip_connection: true
+  head:
+    hidden_size: 64
+    dropout: 0.10
+    output_classes: 3
+
+training:
+  optimizer: AdamW
+  learning_rate: 0.0003
+  weight_decay: 0.0001
+  effective_batch_size: 64
+  maximum_epochs: 50
+  early_stopping_metric: validation_log_loss
+  early_stopping_patience: 7
+  lr_reduce_factor: 0.5
+  lr_reduce_patience: 3
+  gradient_clip_norm: 1.0
+  seeds:
+    - 11
+    - 23
+    - 37
+    - 53
+    - 71
+  mixed_precision: true
+  # FR-F staged promotion: smoke -> screening -> confirmation -> frozen_candidate
+  stage: smoke
+  # 20.4: BTCUSDT labels are meaningfully imbalanced (NEUTRAL ~46-50%) - weight by default.
+  # CNNGRUTrainer always ALSO runs the unweighted ablation regardless of this flag.
+  use_class_weights: true
+
+calibration:
+  method: temperature_scaling
+  fit_on: inner_calibration_only   # FR-D: never outer_evaluation or holdout
+
+policy:
+  type: expected_value
+  maximum_open_positions: 1
+  allow_pyramiding: false
+  allow_reversal_while_open: false
+  minimum_ev_bps: VALIDATION_SELECTED
+
+backtest:
+  position_sizing: constant_notional
+  include_fees: true
+  include_spread: true
+  include_market_impact: true
+  include_latency: true
+  include_funding: true
+  cost_scenarios:
+    - low
+    - base
+    - stress
+
+monitoring:
+  track_overflow_rate: true
+  track_feature_drift: true
+  track_probability_drift: true
+  track_calibration: true
+  track_execution_slippage: true

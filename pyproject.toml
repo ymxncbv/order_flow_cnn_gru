@@ -1,0 +1,23 @@
+[project]
+name = "rnn-of"
+version = "0.1.0"
+description = "Aggressor-signed volume-profile trading system"
+requires-python = ">=3.11"
+
+[tool.setuptools]
+packages = [
+    "src",
+    "src.ingestion",
+    "src.features",
+    "src.labels",
+    "src.models",
+    "src.validation",
+    "src.backtest",
+    "src.funding",
+    "src.live",
+    "src.tests",
+]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"

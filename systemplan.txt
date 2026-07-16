@@ -1,0 +1,3461 @@
+Engineering Blueprint: Aggressor-Signed Volume-Profile Neural Trading Model
+
+This document is intended to be copied directly into a project specification and handed to engineering.
+
+The selected source is Binance USD-M Futures BTCUSDT aggregated trades. Binance documents the futures aggTrades schema as aggregate trade ID, pric, timestamp, and whether the buyer was the maker. Binance also states that fills with the same price and taking side are aggregated over approximately 100 milliseconds. Consequently, this dataset preserves signed executed quantity and price, but each row may represent multiple underlying fills rather than one individual trade. provides monthly and daily archive files and a corresponding .CHECKSUM file for each ZIP. Its public-data documentation also warns that archived files can later be replaced following corrections, so every download must be tracked by checksum and data-version metadata. t first available BTCUSDT timestamp should be measured from the downloaded data. The expected value supplied for this project is:
+
+2021-06-14T06:04:10.000Z
+
+The pipeline must verify and report the actual minimum timestamp rather than silently assuming it.
+
+BEGIN ENGINEERING SPECIFICATION
+0. Document status
+Project name:
+Aggressor-Signed Volume-Profile Model
+
+Initial instrument:
+Binance USD-M Futures BTCUSDT perpetual
+
+Initial data type:
+Aggregated trades, or aggTrades
+
+Initial candle interval:
+5 minutes
+
+Initial prediction problem:
+Three-class classification:
+    DOWN
+    NEUTRAL
+    UP
+
+Initial neural architecture:
+Location-preserving 1D CNN
+    ->
+Per-candle feature fusion
+    ->
+One-layer GRU
+    ->
+Latest-candle skip connection
+    ->
+Three-class prediction head
+
+Primary sequence length:
+32 candles
+
+Sequence-length experiments:
+8, 16, 32, and 64 candles
+
+Primary profile channels:
+1. Normalized total-volume profile
+2. Normalized aggressive-volume-delta profile
+
+Price grid:
+65 basis-point-relative buckets centered on candle open
+
+Target:
+Volatility-adjusted triple-barrier label
+
+Validation:
+Purged chronological walk-forward validation
+
+Execution evaluation:
+Market-entry simulation after signal time, including latency,
+fees, spread allowance, slippage, and funding where applicable
+1. Objective
+
+The system will transform Binance BTCUSDT futures aggregated trades into a sequence of per-candle order-flow footprints.
+
+Each candle will contain:
+
+A spatial profile:
+    Executed volume by relative price level
+    Aggressive buy/sell imbalance by relative price level
+
+A scalar context vector:
+    Candle geometry
+    Relative volume
+    Relative volatility
+    Order-flow imbalance
+    Recent trend
+    Overflow information
+
+A CNN will learn local structures across neighboring price buckets inside each candle.
+
+A GRU will learn how the sequence of recent footprint structures evolves through time.
+
+The model will estimate:
+
+P(DOWN)
+P(NEUTRAL)
+P(UP)
+
+The trading system will not automatically trade the highest-probability class. It will translate calibrated probabilities into an expected-value decision after applying estimated trading costs.
+
+2. Non-goals for Version 1
+
+Version 1 must not include the following:
+
+Order-book reconstruction
+Level-2 order-book features
+Liquidation-feed features
+Open-interest features
+Funding-rate prediction
+Multiple symbols
+Cross-exchange data
+A large transformer
+Reinforcement learning
+Dynamic leverage optimization
+Portfolio allocation
+Automatic live trading with real money
+
+These may be introduced only after Version 1 demonstrates stable out-of-sample performance.
+
+3. Core design principles
+3.1 Separate spatial and temporal information
+
+The price buckets inside one candle are spatially ordered.
+
+Adjacent buckets have a relationship similar to adjacent pixels or adjacent points in a signal.
+
+The candles themselves are temporally ordered.
+
+Therefore:
+
+CNN:
+    Learns patterns across relative price levels within one candle
+
+GRU:
+    Learns patterns across a sequence of candles
+3.2 Preserve price location
+
+The model must distinguish between:
+
+Aggressive buying below the candle open
+Aggressive buying above the candle open
+
+Aggressive selling near the candle high
+Aggressive selling near the candle low
+
+For this reason, the CNN must not use full global-average pooling across the complete price axis.
+
+3.3 Separate profile shape from market activity
+
+The normalized footprint should describe the shape of executed flow.
+
+Scalar features should describe how large or unusual the candle was relative to the recent market regime.
+
+3.4 Use only information available at prediction time
+
+For a signal generated after candle t closes:
+
+Allowed:
+    All trades inside candles up to and including candle t
+    Current candle OHLC and volume
+    Rolling statistics ending at candle t - 1
+    Historical candles before t
+
+Not allowed:
+    Any trade after candle t
+    A scaler fitted on validation or test data
+    A price-grid range fitted using future data
+    A rolling value containing future observations
+    Entry at a price that occurred before the signal existed
+3.5 Treat the untouched final test set as single-use
+
+The final test set is not a development environment.
+
+It must not be used to:
+
+Choose sequence length
+Choose barriers
+Choose model size
+Choose confidence thresholds
+Choose transaction-cost assumptions
+Choose feature sets
+Choose probability calibration
+4. Source-data contract
+4.1 Archive location
+https://data.binance.vision/?prefix=data/futures/um/monthly/aggTrades/BTCUSDT/
+
+Monthly filename pattern:
+
+BTCUSDT-aggTrades-YYYY-MM.zip
+
+Checksum filename pattern:
+
+BTCUSDT-aggTrades-YYYY-MM.zip.CHECKSUM
+4.2 Expected CSV schema
+
+The normalized schema must be:
+
+agg_trade_id:
+    Signed 64-bit integer
+
+price:
+    Positive decimal number
+
+quantity:
+    Positive decimal number
+
+first_trade_id:
+    Signed 64-bit integer
+
+last_trade_id:
+    Signed 64-bit integer
+
+transact_time_ms:
+    Signed 64-bit Unix timestamp in milliseconds
+
+is_buyer_maker:
+    Boolean
+
+Official Binance futures archive documentation defines these seven fields in this order. er must support both:
+
+CSV with a header
+CSV without a header
+
+Header detection must be based on the first row, not on a hard-coded assumption.
+
+4.3 Meaning of the maker flag
+
+Aggressor-side classification:
+
+if is_buyer_maker == false:
+    buyer is the taker
+    aggressive side = BUY
+    aggressor_sign = +1
+
+if is_buyer_maker == true:
+    buyer is the maker
+    seller is the taker
+    aggressive side = SELL
+    aggressor_sign = -1
+
+This rule must be unit-tested with explicit examples.
+
+4.4 Aggregation limitation
+
+One row is not necessarily one individual trade.
+
+Binance aggregates fills that share price and taking side over approximately 100 milliseconds. Only aggregated market trades are represented; Binance documents that insurance-fund and ADL trades are not included in this aggregate stream. nces:
+
+The quantity field is useful for executed-volume analysis.
+
+The maker flag is useful for aggressor-side analysis.
+
+The number of aggTrade rows is not the number of individual fills.
+
+The model must call this field:
+    aggregate_record_count
+
+It must not call it:
+    trade_count
+unless the distinction is explicitly documented.
+
+Optional diagnostic:
+
+constituent_id_span = last_trade_id - first_trade_id + 1
+
+Do not use this as a core Version 1 feature until its behavior has been validated across the archive.
+
+4.5 Numeric representation
+
+Recommended storage:
+
+Raw archive:
+    Preserve original ZIP unchanged.
+
+Normalized trades:
+    price: float64 or decimal128
+    quantity: float64 or decimal128
+    quote_notional: float64
+    relative_bps: float32 or float64
+    IDs: int64
+    timestamp: int64
+    aggressor_sign: int8
+
+Model features:
+    float32
+
+Calculations used to create candles and profiles should be performed in float64.
+
+The resulting model tensors may be converted to float32.
+
+4.6 Quote-notional weight
+
+For each aggregate record:
+
+quote_notional_i = price_i * quantity_i
+
+Explanation:
+
+price_i:
+    BTCUSDT execution price
+
+quantity_i:
+    Executed BTC quantity represented by the aggregate record
+
+quote_notional_i:
+    Approximate USDT value of the represented execution
+
+The footprint will use quote notional rather than raw BTC quantity because it remains more economically comparable as the BTC price changes.
+
+5. Project architecture
+
+The system should be divided into the following components:
+
+1. ArchiveDownloader
+2. ArchiveChecksumValidator
+3. AggTradeParser
+4. TradeNormalizer
+5. CandleBuilder
+6. DataQualityValidator
+7. FoldDefinitionBuilder
+8. FoldFeatureCalibrator
+9. FootprintBuilder
+10. ScalarFeatureBuilder
+11. TripleBarrierLabelBuilder
+12. DatasetAssembler
+13. BaselineTrainer
+14. CNNGRUTrainer
+15. ProbabilityCalibrator
+16. ExecutionSimulator
+17. WalkForwardEvaluator
+18. ReportGenerator
+19. LiveCandleBuilder
+20. LiveInferenceService
+21. DriftMonitor
+
+The same feature-generation library must be used for:
+
+Offline training
+Offline validation
+Offline backtesting
+Paper trading
+Live inference
+
+Do not implement separate formulas for research and live environments.
+
+6. Recommended storage layout
+project_root/
+    config/
+        base.yaml
+        experiments/
+        cost_scenarios/
+
+    data/
+        raw/
+            binance/
+                futures_um/
+                    aggTrades/
+                        BTCUSDT/
+                            2021/
+                                BTCUSDT-aggTrades-2021-06.zip
+                                BTCUSDT-aggTrades-2021-06.zip.CHECKSUM
+                            ...
+
+        manifests/
+            download_manifest.parquet
+            archive_versions.parquet
+
+        bronze/
+            aggtrades/
+                symbol=BTCUSDT/
+                    year=2021/
+                        month=06/
+                            part-000.parquet
+                    ...
+
+        silver/
+            enriched_trades/
+                interval=5m/
+                    symbol=BTCUSDT/
+                        year=2021/
+                            month=06/
+                                part-000.parquet
+
+            candles/
+                interval=5m/
+                    symbol=BTCUSDT/
+                        year=2021/
+                            month=06/
+                                candles.parquet
+
+        features/
+            feature_version=<hash>/
+                fold=<fold_id>/
+                    footprints.zarr
+                    scalars.parquet
+                    feature_index.parquet
+                    feature_transform.json
+
+        labels/
+            label_version=<hash>/
+                labels.parquet
+                label_config.json
+
+        datasets/
+            dataset_version=<hash>/
+                fold=<fold_id>/
+                    train_index.parquet
+                    validation_index.parquet
+                    test_index.parquet
+
+    models/
+        experiment=<experiment_id>/
+            fold=<fold_id>/
+                seed=<seed>/
+                    model.pt
+                    training_history.json
+                    scaler.json
+                    calibration.json
+                    config.yaml
+
+    reports/
+        experiment=<experiment_id>/
+            classification_metrics.json
+            trading_metrics.json
+            fold_summary.csv
+            trades.parquet
+            equity_curve.parquet
+            plots/
+
+    src/
+        ingestion/
+        features/
+        labels/
+        models/
+        validation/
+        backtest/
+        live/
+        tests/
+6.1 File-format recommendations
+Raw downloads:
+    ZIP
+
+Normalized trade tables:
+    Parquet with Zstandard compression
+
+Candle tables:
+    Parquet
+
+Footprint tensors:
+    Zarr or chunked memory-mapped NumPy arrays
+
+Indexes, metadata, scalars, labels:
+    Parquet
+
+Models:
+    PyTorch state dictionaries plus configuration
+
+A single enormous .npy file should not be the source of truth because it is difficult to append, partition, inspect, and version.
+
+7. Archive manifest
+
+For every downloaded file, store:
+
+source_url
+local_path
+filename
+symbol
+market
+data_type
+year
+month
+download_time_utc
+file_size_bytes
+expected_sha256
+actual_sha256
+checksum_valid
+archive_modified_time, if available
+row_count
+minimum_timestamp_ms
+maximum_timestamp_ms
+minimum_agg_trade_id
+maximum_agg_trade_id
+parser_version
+data_version
+parse_status
+validation_status
+
+Rules:
+
+A file with an invalid checksum must never enter the normalized dataset.
+
+A changed official checksum creates a new archive version.
+
+A changed archive must trigger rebuilding all affected downstream partitions.
+
+Raw archives must be immutable.
+
+Never overwrite an old raw archive version without preserving its checksum record.
+8. Ingestion and normalization
+8.1 Required ordering
+
+Sort all aggregate records by:
+
+1. transact_time_ms ascending
+2. agg_trade_id ascending
+
+The aggregate ID acts as the deterministic tie-breaker when multiple records have the same millisecond timestamp.
+
+8.2 Duplicate handling
+
+Primary identity:
+
+agg_trade_id
+
+Rules:
+
+Exact duplicate:
+    Same agg_trade_id and all fields identical
+    -> keep one row and log duplicate count
+
+Conflicting duplicate:
+    Same agg_trade_id but one or more fields differ
+    -> fatal data-quality error
+
+Duplicate across monthly boundaries:
+    apply the same rules
+8.3 Basic validation
+
+Every row must satisfy:
+
+agg_trade_id >= 0
+price > 0
+quantity > 0
+first_trade_id >= 0
+last_trade_id >= first_trade_id
+transact_time_ms > 0
+is_buyer_maker is valid Boolean
+8.4 Timestamp validation
+
+All internal timestamps must remain:
+
+Unix milliseconds
+UTC
+
+Convert to human-readable UTC only for reports.
+
+Do not convert internal timestamps to local exchange time.
+
+8.5 Expected initial timestamp
+
+Configuration:
+
+expected_min_timestamp_utc = 2021-06-14T06:04:10.000Z
+
+After ingestion:
+
+actual_min_timestamp_utc = minimum transact_time_ms in normalized data
+
+Behavior:
+
+if actual == expected:
+    mark check as passed
+
+if actual < expected:
+    report that older data was found
+    do not automatically discard it
+
+if actual > expected:
+    report missing expected history
+    stop unless explicitly overridden
+
+Given the expected first timestamp, the first 5-minute candle would start at:
+
+2021-06-14T06:00:00.000Z
+
+That candle would be incomplete because data begins at 06:04:10.
+
+It must be marked invalid and excluded.
+
+The first potentially complete 5-minute candle begins at:
+
+2021-06-14T06:05:00.000Z
+9. Candle construction
+9.1 Candle boundaries
+
+Default interval:
+
+interval_ms = 300000
+
+Formula:
+
+candle_start_ms =
+    floor(transact_time_ms / interval_ms) * interval_ms
+
+candle_end_ms =
+    candle_start_ms + interval_ms
+
+Each candle includes records in:
+
+[candle_start_ms, candle_end_ms)
+
+The start is inclusive.
+
+The end is exclusive.
+
+9.2 Deterministic OHLC
+
+After sorting by timestamp and aggregate ID:
+
+open_t:
+    Price of the first aggregate record in candle t
+
+high_t:
+    Maximum price in candle t
+
+low_t:
+    Minimum price in candle t
+
+close_t:
+    Price of the last aggregate record in candle t
+9.3 Candle totals
+
+For candle t:
+
+base_volume_t =
+    sum(quantity_i)
+
+quote_volume_t =
+    sum(price_i * quantity_i)
+
+aggressive_buy_quote_t =
+    sum(quote_notional_i where aggressor_sign_i = +1)
+
+aggressive_sell_quote_t =
+    sum(quote_notional_i where aggressor_sign_i = -1)
+
+delta_quote_t =
+    aggressive_buy_quote_t - aggressive_sell_quote_t
+
+aggregate_record_count_t =
+    number of aggTrade rows in candle t
+
+Identity:
+
+quote_volume_t =
+    aggressive_buy_quote_t + aggressive_sell_quote_t
+
+This identity must pass within floating-point tolerance.
+
+9.4 VWAP
+
+Formula:
+
+vwap_t =
+    sum(price_i * quantity_i) / sum(quantity_i)
+
+Explanation:
+
+The numerator is total quote notional.
+The denominator is total base quantity.
+The result is the volume-weighted average execution price.
+9.5 Missing and empty candles
+
+Create a complete UTC candle index.
+
+For each expected interval:
+
+if one or more valid aggregate records exist:
+    candle is valid
+
+if no records exist:
+    candle is invalid by default
+
+Do not create a legitimate all-zero footprint for missing data.
+
+Reason:
+
+An all-zero price bucket means:
+    no execution occurred in that price bucket inside a valid candle
+
+An entirely missing candle means:
+    the input data may be incomplete
+
+These are not the same condition.
+
+Any sample whose input sequence contains an invalid candle must be excluded in Version 1.
+
+9.6 Optional cross-validation against Binance klines
+
+As a high-value audit, engineering may download the matching Binance 5-minute kline archive and compare:
+
+Open
+High
+Low
+Close
+Base volume
+Quote volume
+Number of records/trades where semantically comparable
+
+Kline data must be used only for validation in Version 1, not as a replacement for the aggTrade reconstruction.
+
+10. Enriched trade records
+
+Each normalized aggregate record should be enriched with:
+
+candle_start_ms
+candle_end_ms
+candle_open
+quote_notional
+aggressor_sign
+relative_bps
+
+Relative-price formula:
+
+relative_bps_i =
+    10000 * ln(price_i / candle_open_t)
+
+Explanation:
+
+ln:
+    Natural logarithm
+
+price_i:
+    Execution price of aggregate record i
+
+candle_open_t:
+    Open price of the candle containing record i
+
+relative_bps_i:
+    Approximate basis-point distance from the candle open
+
+Interpretation:
+
+relative_bps = 0:
+    trade occurred at the candle open
+
+relative_bps = +10:
+    trade occurred approximately 10 basis points above the open
+
+relative_bps = -10:
+    trade occurred approximately 10 basis points below the open
+
+This representation is stable when BTC trades at different nominal price levels.
+
+11. Training-fold feature calibration
+
+All fold-dependent transformations must be fitted on the training portion of that fold only.
+
+This includes:
+
+Price-grid range R
+Scalar medians
+Scalar interquartile ranges
+Scalar clipping thresholds, if data-dependent
+Class weights
+Probability calibration
+Policy thresholds
+11.1 Candle excursion
+
+For every valid training candle:
+
+upper_excursion_bps_t =
+    10000 * ln(high_t / open_t)
+
+lower_excursion_bps_t =
+    10000 * ln(open_t / low_t)
+
+max_abs_excursion_bps_t =
+    max(upper_excursion_bps_t, lower_excursion_bps_t)
+11.2 Grid range
+
+Default:
+
+range_quantile = 0.995
+
+Formula:
+
+R_raw =
+    quantile(
+        max_abs_excursion_bps_t over training candles,
+        0.995
+    )
+
+Optionally round upward:
+
+R =
+    ceil(R_raw / range_rounding_bps) * range_rounding_bps
+
+Recommended initial setting:
+
+range_rounding_bps = 1.0
+
+The resulting R must be stored in:
+
+feature_transform.json
+
+It must not be recomputed on validation or test data.
+
+11.3 Number of bins
+
+Default:
+
+K = 65
+
+The grid covers:
+
+[-R, +R]
+
+Bin width:
+
+bin_width_bps = (2 * R) / K
+
+Because K is odd and the grid is symmetric, the central bucket contains zero.
+
+11.4 Bin assignment
+
+First preserve overflow flags:
+
+is_lower_overflow_i =
+    relative_bps_i < -R
+
+is_upper_overflow_i =
+    relative_bps_i > +R
+
+Then clip for spatial bin assignment:
+
+clipped_bps_i =
+    min(max(relative_bps_i, -R), R - epsilon)
+
+Bucket:
+
+bucket_i =
+    floor(
+        ((clipped_bps_i + R) / (2 * R)) * K
+    )
+
+Enforce:
+
+0 <= bucket_i < K
+
+Use a small positive epsilon so that +R does not produce bucket index K.
+
+12. Footprint construction
+12.1 Per-bucket aggressive flow
+
+For candle t and bucket k:
+
+buy_quote_tk =
+    sum(
+        quote_notional_i
+        where candle_i = t
+        and bucket_i = k
+        and aggressor_sign_i = +1
+    )
+
+sell_quote_tk =
+    sum(
+        quote_notional_i
+        where candle_i = t
+        and bucket_i = k
+        and aggressor_sign_i = -1
+    )
+
+Then:
+
+total_quote_tk =
+    buy_quote_tk + sell_quote_tk
+
+delta_quote_tk =
+    buy_quote_tk - sell_quote_tk
+12.2 Primary profile channels
+
+Total candle quote volume:
+
+total_candle_quote_t =
+    sum(total_quote_tk over all k)
+
+Channel 1:
+
+volume_shape_tk =
+    total_quote_tk / (total_candle_quote_t + epsilon)
+
+Explanation:
+
+This describes where execution occurred inside the candle.
+
+The values are non-negative.
+
+For a valid candle, the values sum to approximately 1.
+
+Channel 2:
+
+delta_shape_tk =
+    delta_quote_tk / (total_candle_quote_t + epsilon)
+
+Explanation:
+
+Positive value:
+    aggressive buyers dominated in this price bucket
+
+Negative value:
+    aggressive sellers dominated in this price bucket
+
+Value near zero:
+    aggressive buy and sell notional were balanced,
+    or little volume occurred in the bucket
+
+Required invariant:
+
+abs(delta_shape_tk) <= volume_shape_tk + tolerance
+12.3 Final profile tensor
+
+Per candle:
+
+profile_t shape = [2, 65]
+
+Channel order:
+
+profile_t[0, :] = volume_shape
+profile_t[1, :] = delta_shape
+
+Dataset order:
+
+profiles shape = [number_of_candles, 2, 65]
+
+Model-batch order:
+
+[batch_size, sequence_length, 2, 65]
+12.4 Overflow scalar features
+
+Before clipping:
+
+lower_overflow_quote_t =
+    sum(quote_notional_i where relative_bps_i < -R)
+
+upper_overflow_quote_t =
+    sum(quote_notional_i where relative_bps_i > +R)
+
+Normalize:
+
+lower_overflow_fraction_t =
+    lower_overflow_quote_t /
+    (total_candle_quote_t + epsilon)
+
+upper_overflow_fraction_t =
+    upper_overflow_quote_t /
+    (total_candle_quote_t + epsilon)
+
+These scalars tell the model when the edge buckets contain clipped liquidation-style excursions.
+
+12.5 Alternative channel ablation
+
+Test this representation separately:
+
+buy_shape_tk =
+    buy_quote_tk / total_candle_quote_t
+
+sell_shape_tk =
+    sell_quote_tk / total_candle_quote_t
+
+Do not combine all four channels in the first experiment because:
+
+total = buy + sell
+delta = buy - sell
+
+The two representations contain equivalent information when normalized by the same denominator.
+
+13. Causal rolling-state calculations
+13.1 EWMA definition
+
+For a series x_t and half-life h:
+
+alpha =
+    1 - exp(ln(0.5) / h)
+
+Update:
+
+ewma_t =
+    alpha * x_t +
+    (1 - alpha) * ewma_(t-1)
+
+Critical ordering for feature construction:
+
+1. Read baseline from ewma_(t-1)
+2. Calculate feature for candle t
+3. Update EWMA using x_t
+
+Do not update the EWMA before calculating candle t's surprise feature.
+
+13.2 Warm-up
+
+Recommended minimum warm-up:
+
+minimum_rolling_warmup_candles = 128
+
+No model sample may be created until:
+
+All required historical lookbacks exist
+All rolling baselines are valid
+The complete input sequence exists
+14. Scalar feature specification
+
+Recommended Version 1 scalar set:
+
+01. volume_surprise
+02. delta_ratio
+03. aggregate_record_count_surprise
+04. return_open_close_scaled
+05. range_scaled
+06. signed_body_to_range
+07. close_location_centered
+08. vwap_offset_scaled
+09. lower_overflow_fraction
+10. upper_overflow_fraction
+11. volatility_ratio_short_long
+12. momentum_4_scaled
+13. momentum_12_scaled
+14. momentum_48_scaled
+15. time_of_day_sin
+16. time_of_day_cos
+14.1 Volume surprise
+
+Past-only baseline:
+
+volume_baseline_t =
+    EWMA of quote_volume ending at t - 1
+
+Feature:
+
+volume_surprise_t =
+    ln(
+        (quote_volume_t + epsilon) /
+        (volume_baseline_t + epsilon)
+    )
+
+Interpretation:
+
+0:
+    current volume is near its recent baseline
+
+positive:
+    current volume is unusually high
+
+negative:
+    current volume is unusually low
+
+Recommended half-life:
+
+volume_half_life = 32 or 64 candles
+14.2 Overall delta ratio
+delta_ratio_t =
+    delta_quote_t /
+    (quote_volume_t + epsilon)
+
+Range:
+
+approximately -1 to +1
+
+Interpretation:
+
++1:
+    nearly all represented notional was aggressive buying
+
+-1:
+    nearly all represented notional was aggressive selling
+
+0:
+    approximately balanced
+14.3 Aggregate-record-count surprise
+
+Past baseline:
+
+record_count_baseline_t =
+    EWMA of aggregate_record_count ending at t - 1
+
+Feature:
+
+aggregate_record_count_surprise_t =
+    ln(
+        (aggregate_record_count_t + 1) /
+        (record_count_baseline_t + 1)
+    )
+
+The +1 prevents division by zero.
+
+This feature measures unusual message or aggregate-record activity, not exact individual trade count.
+
+14.4 Close-to-close volatility
+
+Define close-to-close return:
+
+return_cc_t =
+    ln(close_t / close_(t-1))
+
+Past-only short volatility:
+
+sigma_short_t =
+    sqrt(
+        EWMA of return_cc^2 ending at t - 1
+        with half-life 16
+    )
+
+Past-only long volatility:
+
+sigma_long_t =
+    sqrt(
+        EWMA of return_cc^2 ending at t - 1
+        with half-life 64
+    )
+
+Use a small floor:
+
+sigma_effective_t =
+    max(sigma_long_t, sigma_floor)
+
+The floor should be configured and stored with the feature version.
+
+14.5 Open-to-close return scaled by prior volatility
+return_open_close_scaled_t =
+    ln(close_t / open_t) /
+    (sigma_effective_t + epsilon)
+
+This distinguishes a large candle for the current regime from an ordinary candle in a volatile regime.
+
+14.6 Range scaled by prior volatility
+range_log_t =
+    ln(high_t / low_t)
+
+Feature:
+
+range_scaled_t =
+    range_log_t /
+    (sigma_effective_t + epsilon)
+14.7 Signed body-to-range ratio
+signed_body_to_range_t =
+    ln(close_t / open_t) /
+    (ln(high_t / low_t) + epsilon)
+
+Clip to:
+
+[-1, +1]
+
+Interpretation:
+
+Near +1:
+    candle closed near the top of its range
+
+Near -1:
+    candle closed near the bottom of its range
+
+Near 0:
+    small body relative to the full range
+14.8 Centered close location
+close_location_centered_t =
+    2 * (
+        (close_t - low_t) /
+        (high_t - low_t + epsilon)
+    ) - 1
+
+Interpretation:
+
++1:
+    close at high
+
+0:
+    close near middle
+
+-1:
+    close at low
+
+For a zero-range candle, set this feature to zero and set a zero-range diagnostic flag.
+
+14.9 VWAP offset
+vwap_offset_scaled_t =
+    ln(vwap_t / open_t) /
+    (sigma_effective_t + epsilon)
+
+This records where the center of executed volume sits relative to the candle open.
+
+14.10 Volatility regime ratio
+volatility_ratio_short_long_t =
+    ln(
+        (sigma_short_t + epsilon) /
+        (sigma_long_t + epsilon)
+    )
+
+Interpretation:
+
+positive:
+    recent volatility is expanding
+
+negative:
+    recent volatility is contracting
+14.11 Momentum features
+
+For lookback h:
+
+momentum_h_scaled_t =
+    ln(close_t / close_(t-h)) /
+    (
+        sigma_effective_t * sqrt(h) +
+        epsilon
+    )
+
+Version 1 lookbacks:
+
+h = 4
+h = 12
+h = 48
+
+With 5-minute candles, these correspond to:
+
+4 candles:
+    20 minutes
+
+12 candles:
+    60 minutes
+
+48 candles:
+    4 hours
+14.12 Time-of-day encoding
+
+Calculate UTC minute of day:
+
+minute_of_day =
+    hour_utc * 60 + minute_utc
+
+Features:
+
+time_of_day_sin =
+    sin(2 * pi * minute_of_day / 1440)
+
+time_of_day_cos =
+    cos(2 * pi * minute_of_day / 1440)
+
+The pair represents time cyclically, so midnight is close to both 23:59 and 00:01.
+
+These features should be included as an ablation rather than assumed to add value.
+
+15. Scalar-feature normalization
+
+Fit a robust scaler using training candles only.
+
+For each scalar feature j:
+
+center_j =
+    median of feature j in training data
+
+iqr_j =
+    percentile_75_j - percentile_25_j
+
+scale_j =
+    max(iqr_j / 1.349, scale_floor_j)
+
+Transform:
+
+scaled_x_tj =
+    (x_tj - center_j) / scale_j
+
+Then clip:
+
+scaled_x_tj =
+    clip(scaled_x_tj, -8, +8)
+
+Explanation:
+
+median:
+    Robust location estimate
+
+IQR:
+    Robust spread estimate
+
+division by 1.349:
+    Converts normal-distribution IQR to an approximate standard deviation
+
+clipping:
+    Prevents a small number of extreme observations from destabilizing training
+
+Do not fit the scaler on:
+
+Validation data
+Test data
+The complete dataset
+
+Store:
+
+feature name
+median
+IQR
+scale
+clip bounds
+training-period timestamps
+16. Sample assembly
+16.1 Decision candle
+
+Let t be the most recent fully closed candle.
+
+The model input includes:
+
+t - T + 1
+through
+t
+
+where T is sequence length.
+
+The target begins only after candle t is complete.
+
+16.2 Primary sequence length
+
+Default:
+
+T = 32
+
+With 5-minute candles:
+
+32 candles = 160 minutes
+
+This provides detailed short-term order-flow history without forcing the model to process 64 full-resolution footprints.
+
+16.3 Required sequence experiments
+
+Train otherwise identical models for:
+
+T = 8
+T = 16
+T = 32
+T = 64
+
+Do not change the following while comparing sequence lengths:
+
+Features
+Label definition
+CNN size
+GRU size
+Training folds
+Cost assumptions
+Random seeds
+Metric calculation
+16.4 Sample tensors
+
+Profiles:
+
+X_profile shape =
+    [T, 2, 65]
+
+Scalars:
+
+X_scalar shape =
+    [T, number_of_scalar_features]
+
+Label:
+
+y in {0, 1, 2}
+
+Mapping:
+
+0 = DOWN
+1 = NEUTRAL
+2 = UP
+
+Metadata:
+
+sample_id
+decision_candle_start_ms
+decision_candle_end_ms
+entry_reference_time_ms
+label_end_time_ms
+fold_id
+feature_version
+label_version
+16.5 Validity conditions
+
+A sample is valid only when:
+
+Every candle in the input sequence is valid
+Every scalar feature is finite
+Every profile value is finite
+Rolling warm-up is complete
+A realistic entry reference was found
+The complete label horizon exists
+The sample belongs to exactly one fold partition
+17. Triple-barrier target
+17.1 Prediction timing
+
+For decision candle t:
+
+decision_time =
+    candle_end_ms_t
+
+Optional live parity delay:
+
+signal_ready_time =
+    decision_time + candle_close_grace_ms
+
+Entry eligibility:
+
+entry_search_time =
+    signal_ready_time + model_and_execution_latency_ms
+
+Entry reference:
+
+entry_reference_record =
+    first aggTrade where transact_time_ms >= entry_search_time
+
+entry_reference_price =
+    price of entry_reference_record
+
+Do not use the exact close price of candle t as the entry price unless it remains executable after the signal exists.
+
+17.2 Initial latency parameters
+
+Latency must be configurable.
+
+Initial research scenarios:
+
+100 ms
+250 ms
+500 ms
+1000 ms
+
+Primary conservative default:
+
+500 ms
+
+This is a research assumption, not a statement about actual production latency.
+
+17.3 Prediction horizon
+
+Initial default:
+
+H = 12 candles
+
+At 5 minutes:
+
+H = 12 corresponds to 60 minutes
+
+Candidate horizons:
+
+6 candles
+12 candles
+24 candles
+17.4 Causal volatility estimate for barriers
+
+Use the past-only per-candle volatility:
+
+sigma_label_t =
+    sqrt(
+        EWMA of return_cc^2 ending at t - 1
+    )
+
+Horizon-scaled volatility:
+
+horizon_sigma_t =
+    sigma_label_t * sqrt(H)
+17.5 Cost floor
+
+Define:
+
+fee_entry_bps
+fee_exit_bps
+half_spread_entry_bps
+half_spread_exit_bps
+market_impact_entry_bps
+market_impact_exit_bps
+funding_allowance_bps
+edge_buffer_bps
+
+Total cost allowance:
+
+round_trip_cost_bps =
+    fee_entry_bps
+    + fee_exit_bps
+    + half_spread_entry_bps
+    + half_spread_exit_bps
+    + market_impact_entry_bps
+    + market_impact_exit_bps
+    + funding_allowance_bps
+
+Minimum barrier:
+
+minimum_barrier_bps =
+    round_trip_cost_bps + edge_buffer_bps
+
+Fees must be configured from the actual account tier and intended order type. Do not hard-code current public fees into the research pipeline.
+
+17.6 Volatility-adjusted barrier
+
+Default symmetric barrier multiplier:
+
+barrier_multiplier = 1.0
+
+Volatility barrier in basis points:
+
+volatility_barrier_bps =
+    10000 * barrier_multiplier * horizon_sigma_t
+
+Final barrier:
+
+barrier_bps_t =
+    max(
+        volatility_barrier_bps,
+        minimum_barrier_bps
+    )
+
+Convert to log-return units:
+
+barrier_log_t =
+    barrier_bps_t / 10000
+
+Upper price:
+
+upper_price_t =
+    entry_reference_price * exp(+barrier_log_t)
+
+Lower price:
+
+lower_price_t =
+    entry_reference_price * exp(-barrier_log_t)
+17.7 Time barrier
+time_barrier_ms =
+    entry_reference_time_ms +
+    H * interval_ms
+17.8 Label scan
+
+Scan aggregate records after the entry reference record in ascending:
+
+transact_time_ms
+agg_trade_id
+
+Rules:
+
+if price reaches or exceeds upper_price first:
+    label = UP
+
+if price reaches or falls below lower_price first:
+    label = DOWN
+
+if neither barrier is reached by time_barrier_ms:
+    label = NEUTRAL
+
+Because individual future aggTrade records are available, use their actual order rather than relying on future candle OHLC.
+
+17.9 Same-timestamp barrier events
+
+If different aggregate records at the same millisecond cross opposite barriers:
+
+Use agg_trade_id ascending as the deterministic event order.
+
+Log the frequency of this situation.
+
+17.10 Label metadata
+
+Store:
+
+label
+entry_reference_price
+entry_reference_time_ms
+upper_price
+lower_price
+barrier_bps
+barrier_multiplier
+time_barrier_ms
+first_hit_time_ms
+first_hit_agg_trade_id
+time_to_hit_ms
+maximum_favorable_excursion_bps
+maximum_adverse_excursion_bps
+return_at_time_barrier_bps
+label_config_hash
+17.11 Label-distribution warning
+
+On training data, report:
+
+P(DOWN)
+P(NEUTRAL)
+P(UP)
+
+Suggested warning conditions:
+
+NEUTRAL < 15%
+NEUTRAL > 70%
+UP or DOWN < 10%
+
+Do not automatically force equal class balance.
+
+A naturally imbalanced label distribution may still be economically valid.
+
+18. Leakage-free split construction
+18.1 Recommended relative split structure
+Final untouched test:
+    Last 12 complete calendar months
+
+Walk-forward validation:
+    Three-month validation windows
+
+Walk-forward step:
+    Three months
+
+Minimum initial training:
+    At least 18 months
+
+Training style:
+    Expanding window
+
+Example structure:
+
+Fold 1:
+    earliest data -> training end 1
+    purge
+    validation window 1
+
+Fold 2:
+    earliest data -> training end 2
+    purge
+    validation window 2
+
+Fold 3:
+    earliest data -> training end 3
+    purge
+    validation window 3
+
+...
+
+Final:
+    chosen system retrained on all pre-test data
+    evaluated once on final test
+18.2 Purging by actual label interval
+
+Do not implement the purge solely as a fixed row count.
+
+For every training sample, store:
+
+label_end_time_ms
+
+For a validation period beginning at validation_start_ms, require:
+
+training_sample.label_end_time_ms < validation_start_ms
+
+Any training sample whose target interval touches validation time must be removed.
+
+18.3 Optional strict feature embargo
+
+Standard realistic mode:
+
+Purge overlapping target intervals.
+Historical input candles before validation may still be used
+as context for the first validation sample.
+
+Strict stress-test mode:
+
+In addition to target purging,
+remove approximately T - 1 candles around the boundary.
+
+This tests whether performance depends on nearly identical feature windows at the split boundary.
+
+18.4 No random global split
+
+Prohibited:
+
+train_test_split(..., shuffle=True)
+randomly assigning candles to train and validation
+fitting scalers before chronological splitting
+
+Randomly shuffling already-separated training samples into mini-batches is acceptable because each sequence is a self-contained training sample and GRU state is reset.
+
+19. Model architecture
+19.1 Input
+
+Primary configuration:
+
+batch_size = B
+sequence_length = 32
+profile_channels = 2
+price_bins = 65
+scalar_features = 16
+
+Input shapes:
+
+profiles:
+    [B, 32, 2, 65]
+
+scalars:
+    [B, 32, 16]
+19.2 Shared per-candle CNN
+
+Reshape:
+
+[B, T, C, K]
+    ->
+[B * T, C, K]
+
+Layer 1:
+
+Conv1D:
+    in_channels = 2
+    out_channels = 16
+    kernel_size = 5
+    stride = 1
+    padding = 2
+
+Output:
+    [B * T, 16, 65]
+
+GroupNorm:
+    4 groups
+
+Activation:
+    GELU
+
+Layer 2:
+
+Conv1D:
+    in_channels = 16
+    out_channels = 32
+    kernel_size = 3
+    stride = 2
+    padding = 1
+
+Output:
+    [B * T, 32, 33]
+
+GroupNorm:
+    8 groups
+
+Activation:
+    GELU
+
+Layer 3:
+
+Conv1D:
+    in_channels = 32
+    out_channels = 64
+    kernel_size = 3
+    stride = 2
+    padding = 1
+
+Output:
+    [B * T, 64, 17]
+
+GroupNorm:
+    8 groups
+
+Activation:
+    GELU
+
+Spatial compression:
+
+Adaptive average pool:
+    output width = 8
+
+Output:
+    [B * T, 64, 8]
+
+Flatten:
+
+[B * T, 512]
+
+Projection:
+
+Linear:
+    512 -> 64
+
+LayerNorm:
+    64
+
+Activation:
+    GELU
+
+Final footprint embedding:
+
+[B, T, 64]
+19.3 Why full global-average pooling is prohibited
+
+Do not reduce the complete price axis directly to one average value.
+
+A full global average can make these patterns look too similar:
+
+Buying concentrated below open
+Buying concentrated above open
+
+Pooling to eight spatial regions preserves coarse relative-price location.
+
+19.4 Scalar encoder
+
+Input:
+
+[B, T, 16]
+
+Apply:
+
+LayerNorm over scalar dimension
+
+Linear:
+    16 -> 16
+
+GELU
+
+Output:
+
+[B, T, 16]
+19.5 Per-candle fusion
+
+Concatenate:
+
+footprint embedding:
+    64
+
+scalar embedding:
+    16
+
+Result:
+
+candle_token_size = 80
+
+candle_tokens shape =
+    [B, T, 80]
+19.6 Temporal GRU
+GRU:
+    input_size = 80
+    hidden_size = 64
+    num_layers = 1
+    bidirectional = false
+    batch_first = true
+
+Output sequence:
+
+[B, T, 64]
+
+Final GRU context:
+
+gru_context =
+    gru_output[:, -1, :]
+
+shape:
+    [B, 64]
+19.7 Latest-candle skip connection
+
+Latest candle token:
+
+latest_token =
+    candle_tokens[:, -1, :]
+
+shape:
+    [B, 80]
+
+Concatenate:
+
+final_representation =
+    concatenate(
+        gru_context,
+        latest_token
+    )
+
+shape:
+    [B, 144]
+
+Explanation:
+
+The GRU context represents recent history.
+
+The latest token provides a direct path for the newest footprint.
+
+This prevents the current candle from being diluted by temporal compression.
+19.8 Prediction head
+LayerNorm:
+    144
+
+Linear:
+    144 -> 64
+
+GELU
+
+Dropout:
+    0.10
+
+Linear:
+    64 -> 3
+
+Output:
+
+logits shape =
+    [B, 3]
+
+Class order:
+
+index 0 = DOWN
+index 1 = NEUTRAL
+index 2 = UP
+
+Do not include softmax inside the training model when using ordinary cross-entropy loss.
+
+Apply softmax only when probabilities are required:
+
+probabilities =
+    softmax(logits)
+20. Training specification
+20.1 Initial optimizer
+Optimizer:
+    AdamW
+
+Learning rate:
+    0.0003
+
+Weight decay:
+    0.0001
+
+Gradient clipping:
+    maximum L2 norm = 1.0
+20.2 Batch size
+
+Initial:
+
+effective_batch_size = 64
+
+Physical batch size may be:
+
+64
+32 with two-step gradient accumulation
+16 with four-step gradient accumulation
+
+Sequence length and batch size are different parameters.
+
+Reducing batch size does not make old candles less important.
+
+20.3 Epochs and early stopping
+Maximum epochs:
+    50
+
+Early-stopping metric:
+    validation multiclass log loss
+
+Early-stopping patience:
+    7 epochs
+
+Learning-rate reduction:
+    factor 0.5
+    patience 3 epochs
+
+Economic performance should be reported every epoch but should not be the primary early-stopping criterion because it is generally noisier.
+
+20.4 Class weights
+
+Calculate from the training fold only.
+
+For class c:
+
+frequency_c =
+    class_count_c / total_training_samples
+
+raw_weight_c =
+    1 / sqrt(frequency_c)
+
+weight_c =
+    raw_weight_c / mean(raw_weights)
+
+Cap:
+
+weight_c <= 3.0
+
+Renormalize after capping.
+
+Use these weights in cross-entropy only if class imbalance is materially affecting minority-class learning.
+
+Always report an unweighted-loss experiment as an ablation.
+
+20.5 Random seeds
+
+Train each selected architecture with at least:
+
+5 random seeds
+
+Report:
+
+Median result
+Best result
+Worst result
+Standard deviation
+
+Never report only the best seed.
+
+20.6 Reproducibility record
+
+Each training run must store:
+
+Git commit
+Configuration file
+Raw data version
+Archive checksums
+Feature version
+Label version
+Fold definition
+Random seed
+Framework version
+CUDA version, if applicable
+Hardware identifier
+Training start and end timestamps
+Best epoch
+Model checksum
+21. Probability calibration
+
+Neural-network softmax probabilities may be overconfident.
+
+Fit a multiclass temperature scaler using validation predictions only.
+
+Formula:
+
+calibrated_probabilities =
+    softmax(logits / temperature)
+
+Where:
+
+temperature > 0
+
+Fit temperature by minimizing validation log loss.
+
+Rules:
+
+Do not fit calibration on training predictions.
+Do not fit calibration on final test predictions.
+Store one calibration object per model/fold.
+
+Report before and after calibration:
+
+Log loss
+Brier score
+Expected calibration error
+Reliability plots
+22. Baselines
+
+Every neural model must be compared against the same folds and labels.
+
+22.1 No-skill baselines
+Always predict majority class
+Always predict NEUTRAL
+Predict training class frequencies for every sample
+
+Three classes do not imply a 33% accuracy baseline unless the classes are exactly balanced.
+
+22.2 Scalar linear baseline
+Multinomial logistic regression
+
+Input:
+    Latest-candle scalar features
+    Optionally aggregate scalar history
+
+No footprint
+22.3 Linear footprint baseline
+Flatten latest 2 x 65 footprint
+Concatenate latest scalar features
+Train multinomial logistic regression
+22.4 One-candle MLP
+Flatten latest footprint
+Concatenate latest scalars
+Small feed-forward network
+22.5 One-candle CNN
+Latest footprint
+Latest scalars
+CNN encoder
+No GRU
+22.6 Sequence models
+CNN-GRU, T = 8
+CNN-GRU, T = 16
+CNN-GRU, T = 32
+CNN-GRU, T = 64
+22.7 Optional later transformer
+
+Only after the GRU passes research acceptance:
+
+Candle-token projection:
+    80 -> 96
+
+Transformer encoder:
+    layers = 2
+    attention heads = 4
+    model dimension = 96
+    feed-forward dimension = 192
+    dropout = 0.10
+
+Latest-token skip connection retained
+23. Required ablation experiments
+23.1 Channel ablations
+A. Total-volume shape + delta shape
+B. Buy shape + sell shape
+C. Delta shape only
+D. Total-volume shape only
+E. Total + delta + regime-relative intensity
+23.2 Scalar ablations
+A. Footprint only
+B. Scalars only
+C. Footprint + scalars
+D. Remove momentum features
+E. Remove time-of-day features
+F. Remove overflow features
+G. Remove volume-surprise features
+23.3 Architecture ablations
+A. Global average pooling
+B. Location-preserving pooling
+C. No latest-token skip connection
+D. Latest-token skip connection
+E. GRU hidden size 64
+F. GRU hidden size 96
+23.4 Temporal ablations
+Sequence lengths:
+    8, 16, 32, 64
+
+Primary comparison:
+    16 versus 32
+
+Long-history question:
+    Does 64 improve multiple validation folds,
+    or only one market regime?
+23.5 Spatial-order sanity test
+
+Create a diagnostic experiment that randomly permutes the 65 price-bucket positions consistently across the dataset.
+
+Interpretation:
+
+If normal spatial ordering substantially outperforms the permutation:
+    the CNN is using meaningful price-local structure
+
+If performance is unchanged:
+    spatial locality may not be contributing
+
+Do not use the permuted model for production.
+
+24. Execution simulation
+
+Classification quality alone is not sufficient.
+
+The backtester must simulate a tradable policy.
+
+24.1 Initial position rules
+
+Version 1:
+
+Maximum one open position at a time
+No pyramiding
+No simultaneous long and short
+No averaging down
+No discretionary early exit
+No position reversal inside an open trade
+24.2 Entry
+
+For a long:
+
+reference_price =
+    first eligible trade price after configured latency
+
+long_entry_fill =
+    reference_price *
+    exp(
+        (
+            half_spread_entry_bps
+            + market_impact_entry_bps
+        ) / 10000
+    )
+
+For a short:
+
+short_entry_fill =
+    reference_price *
+    exp(
+        -(
+            half_spread_entry_bps
+            + market_impact_entry_bps
+        ) / 10000
+    )
+24.3 Exit
+
+Long exit:
+
+long_exit_fill =
+    raw_exit_reference_price *
+    exp(
+        -(
+            half_spread_exit_bps
+            + market_impact_exit_bps
+        ) / 10000
+    )
+
+Short exit:
+
+short_exit_fill =
+    raw_exit_reference_price *
+    exp(
+        (
+            half_spread_exit_bps
+            + market_impact_exit_bps
+        ) / 10000
+    )
+24.4 Net logarithmic return
+
+Long:
+
+long_net_log_return =
+    ln(long_exit_fill / long_entry_fill)
+    - fee_entry_bps / 10000
+    - fee_exit_bps / 10000
+    - funding_cost_log
+
+Short:
+
+short_net_log_return =
+    ln(short_entry_fill / short_exit_fill)
+    - fee_entry_bps / 10000
+    - fee_exit_bps / 10000
+    - funding_cost_log
+24.5 Exit conditions
+
+Use the same path-aware mechanics as labeling:
+
+Long:
+    take profit at upper barrier
+    stop loss at lower barrier
+    otherwise exit at time barrier
+
+Short:
+    take profit at lower barrier
+    stop loss at upper barrier
+    otherwise exit at time barrier
+
+Time-barrier exit price:
+
+First aggregate trade at or after time_barrier_ms
+24.6 Funding
+
+For final economic evaluation:
+
+If a position crosses a funding timestamp:
+    apply the historical funding payment based on position direction
+
+If historical funding data has not yet been integrated:
+
+Mark results as incomplete.
+Run a conservative funding-cost scenario.
+Do not approve the system for real-capital deployment.
+24.7 Cost scenarios
+
+At least three scenarios:
+
+Low-cost scenario
+Base-cost scenario
+Stress-cost scenario
+
+The exact values must come from:
+
+Account fee tier
+Intended order type
+Measured or conservatively estimated latency
+Measured spread
+Measured market impact at intended order size
+
+Do not select the scenario that makes the model look best.
+
+25. Probability-to-trade policy
+25.1 Class probabilities
+
+After calibration:
+
+p_down
+p_neutral
+p_up
+25.2 Approximate expected value
+
+Let:
+
+U_t =
+    upper barrier distance in return units
+
+L_t =
+    lower barrier distance in return units
+
+neutral_long_return_estimate =
+    average long return of validation NEUTRAL outcomes
+
+neutral_short_return_estimate =
+    average short return of validation NEUTRAL outcomes
+
+Long expected value:
+
+EV_long_t =
+    p_up * U_t
+    - p_down * L_t
+    + p_neutral * neutral_long_return_estimate
+    - estimated_round_trip_cost
+
+Short expected value:
+
+EV_short_t =
+    p_down * L_t
+    - p_up * U_t
+    + p_neutral * neutral_short_return_estimate
+    - estimated_round_trip_cost
+25.3 Initial policy
+if EV_long > minimum_ev
+and EV_long > EV_short:
+    open long
+
+else if EV_short > minimum_ev
+and EV_short > EV_long:
+    open short
+
+else:
+    do nothing
+
+minimum_ev must be selected using validation data only.
+
+Alternative simpler policy for comparison:
+
+Long if:
+    p_up >= probability_threshold
+    and p_up - p_down >= probability_margin
+
+Short if:
+    p_down >= probability_threshold
+    and p_down - p_up >= probability_margin
+
+The expected-value policy is the preferred final implementation.
+
+26. Position sizing
+
+For model research, first use constant notional:
+
+position_notional = 1 normalized unit
+
+This separates signal quality from sizing.
+
+Do not initially optimize leverage.
+
+A later risk-normalized sizing rule may be:
+
+risk_budget =
+    account_equity * risk_fraction
+
+position_notional =
+    risk_budget / stop_distance_fraction
+
+Then apply hard caps:
+
+maximum notional
+maximum leverage
+maximum daily loss
+maximum concurrent exposure
+
+Sizing must be developed and validated separately from the predictive model.
+
+27. Metrics
+27.1 Classification metrics
+
+Report:
+
+Multiclass log loss
+Balanced accuracy
+Macro F1
+Per-class precision
+Per-class recall
+Per-class F1
+Confusion matrix
+One-versus-rest ROC AUC
+Brier score
+Expected calibration error
+
+Do not rely primarily on raw accuracy.
+
+27.2 Economic metrics
+
+Report after all simulated costs:
+
+Total net return
+Annualized return, where meaningful
+Maximum drawdown
+Return divided by maximum drawdown
+Sharpe ratio
+Sortino ratio
+Profit factor
+Average net basis points per trade
+Median net basis points per trade
+Trade win rate
+Number of trades
+Long-trade count
+Short-trade count
+Turnover
+Market exposure
+Average holding time
+Maximum holding time
+Consecutive wins
+Consecutive losses
+Worst trade
+Best trade
+27.3 Stability reports
+
+Break results down by:
+
+Walk-forward fold
+Calendar year
+Calendar quarter
+Long versus short
+Volatility regime
+Volume regime
+Time of day
+Prediction-confidence bucket
+Barrier size bucket
+Transaction-cost scenario
+Latency scenario
+27.4 Statistical uncertainty
+
+Use block bootstrap rather than independent-trade bootstrap when observations overlap in time.
+
+Report confidence intervals for:
+
+Mean net return per trade
+Profit factor
+Sharpe ratio
+Maximum drawdown
+Total test-period return
+28. Data-quality requirements
+28.1 Archive checks
+Checksum passes
+Archive opens successfully
+Expected CSV count found
+CSV schema recognized
+Rows parsed without silent coercion
+28.2 Trade checks
+No negative prices
+No zero prices
+No negative quantities
+No zero quantities
+No invalid Boolean values
+No conflicting duplicate IDs
+Timestamps are ordered after normalization
+IDs are ordered after normalization
+
+Aggregate-ID gaps should be logged, not automatically treated as fatal, because the dataset represents a particular aggregate stream rather than a guarantee that every integer ID must be observed.
+
+28.3 Candle checks
+
+For every valid candle:
+
+low <= open <= high
+low <= close <= high
+high >= low
+quote_volume > 0
+base_volume > 0
+aggregate_record_count > 0
+VWAP between low and high, within tolerance
+buy_quote + sell_quote = quote_volume
+28.4 Footprint checks
+
+For every valid candle:
+
+sum(volume_shape) approximately equals 1
+
+sum(delta_shape) approximately equals delta_ratio
+
+volume_shape[k] >= 0
+
+abs(delta_shape[k]) <= volume_shape[k] + tolerance
+
+all values finite
+
+lower_overflow_fraction >= 0
+
+upper_overflow_fraction >= 0
+
+lower_overflow_fraction + upper_overflow_fraction <= 1 + tolerance
+28.5 Feature prefix-invariance test
+
+This is mandatory.
+
+Procedure:
+
+1. Build features using the complete historical dataset.
+2. Choose several cutoff times.
+3. Rebuild features using data truncated exactly at each cutoff.
+4. Compare the feature vector at each cutoff.
+
+Requirement:
+
+Feature values at time t must be identical whether later data exists or not.
+
+Any difference indicates lookahead leakage or unstable state handling.
+
+28.6 Label-time test
+
+For every sample:
+
+maximum_input_timestamp <= decision_time
+
+decision_time <= entry_reference_time
+
+entry_reference_time < label_end_time
+
+all target-scanning trades occur after entry_reference_time
+28.7 Split leakage test
+
+For each fold:
+
+maximum training label_end_time <
+minimum validation decision_time
+
+The test must be automatic and fatal on failure.
+
+29. Two-pass data-processing strategy
+Pass 1: normalized trades and candles
+
+Input:
+
+Raw monthly ZIP files
+
+Output:
+
+Normalized aggTrade Parquet
+Enriched trade partitions
+5-minute candle table
+Data-quality report
+
+Operations:
+
+Checksum verification
+Parsing
+Sorting
+Deduplication
+Candle assignment
+Aggressor-side assignment
+Quote-notional calculation
+OHLC reconstruction
+Relative-bps calculation
+Pass 2: fold-specific features
+
+Input:
+
+Enriched trades
+Candle table
+Fold definition
+
+Output:
+
+Fold-specific R
+Footprint tensors
+Scalar transform
+Scalar tensors
+Sample index
+
+Operations:
+
+Fit R on training candles
+Fit scalar scaler on training candles
+Bin enriched trades
+Build profiles
+Build sequences
+Validate features
+
+This approach permits correct fold-specific fitting without repeatedly parsing raw ZIP files.
+
+30. Core pipeline pseudocode
+30.1 Candle and enriched-trade builder
+sort records by:
+    transact_time_ms
+    agg_trade_id
+
+current_candle = null
+
+for each aggregate record r:
+
+    candle_start =
+        floor(r.transact_time_ms / interval_ms) * interval_ms
+
+    if current_candle is null
+    or candle_start != current_candle.start:
+
+        if current_candle is not null:
+            finalize current_candle
+
+        initialize new candle:
+            start = candle_start
+            end = candle_start + interval_ms
+            open = r.price
+            high = r.price
+            low = r.price
+            close = r.price
+            first_agg_trade_id = r.agg_trade_id
+
+    quote_notional =
+        r.price * r.quantity
+
+    if r.is_buyer_maker == false:
+        aggressor_sign = +1
+        aggressive_buy_quote += quote_notional
+
+    else:
+        aggressor_sign = -1
+        aggressive_sell_quote += quote_notional
+
+    relative_bps =
+        10000 * ln(r.price / current_candle.open)
+
+    write enriched record:
+        all normalized source fields
+        candle_start
+        candle_end
+        candle_open
+        quote_notional
+        aggressor_sign
+        relative_bps
+
+    update candle:
+        high = max(high, r.price)
+        low = min(low, r.price)
+        close = r.price
+        base_volume += r.quantity
+        quote_volume += quote_notional
+        aggregate_record_count += 1
+        last_agg_trade_id = r.agg_trade_id
+
+after final row:
+    finalize current_candle
+30.2 Fold calibration
+training_candles =
+    candles whose decision times belong to fold training period
+
+for each training candle:
+    excursion =
+        max(
+            10000 * ln(high / open),
+            10000 * ln(open / low)
+        )
+
+R_raw =
+    quantile(excursion, 0.995)
+
+R =
+    round upward to configured basis-point increment
+
+fit robust scalar scaler on training features only
+
+save:
+    R
+    bin edges
+    scalar medians
+    scalar scales
+    clip limits
+    training time range
+    transform hash
+30.3 Profile builder
+initialize for each candle:
+    buy_quote[65] = 0
+    sell_quote[65] = 0
+    lower_overflow_quote = 0
+    upper_overflow_quote = 0
+
+for each enriched record r:
+
+    if r.relative_bps < -R:
+        lower_overflow_quote += r.quote_notional
+
+    if r.relative_bps > +R:
+        upper_overflow_quote += r.quote_notional
+
+    clipped =
+        clip(r.relative_bps, -R, R - epsilon)
+
+    bucket =
+        floor(((clipped + R) / (2 * R)) * 65)
+
+    if r.aggressor_sign == +1:
+        buy_quote[bucket] += r.quote_notional
+
+    else:
+        sell_quote[bucket] += r.quote_notional
+
+total_quote =
+    sum(buy_quote + sell_quote)
+
+volume_shape =
+    (buy_quote + sell_quote) / total_quote
+
+delta_shape =
+    (buy_quote - sell_quote) / total_quote
+
+lower_overflow_fraction =
+    lower_overflow_quote / total_quote
+
+upper_overflow_fraction =
+    upper_overflow_quote / total_quote
+30.4 Sequence builder
+for decision candle index t:
+
+    start_index =
+        t - sequence_length + 1
+
+    if start_index < first_valid_index:
+        skip
+
+    input_candles =
+        candles[start_index : t + 1]
+
+    if any input candle is invalid:
+        skip
+
+    if rolling warm-up is incomplete:
+        skip
+
+    if label is invalid:
+        skip
+
+    create sample:
+        profiles =
+            profile[start_index : t + 1]
+
+        scalars =
+            scalar[start_index : t + 1]
+
+        target =
+            label[t]
+
+        metadata =
+            decision time
+            entry reference
+            label end
+            feature version
+            label version
+30.5 Triple-barrier label builder
+for each valid decision candle t:
+
+    decision_time =
+        candle_end_t
+
+    entry_search_time =
+        decision_time
+        + candle_close_grace_ms
+        + configured_latency_ms
+
+    entry_record =
+        first aggregate record at or after entry_search_time
+
+    if no entry record within maximum_entry_delay_ms:
+        mark label invalid
+        continue
+
+    entry_price =
+        entry_record.price
+
+    sigma =
+        past-only volatility known at decision_time
+
+    horizon_sigma =
+        sigma * sqrt(H)
+
+    volatility_barrier_bps =
+        10000 * barrier_multiplier * horizon_sigma
+
+    barrier_bps =
+        max(
+            volatility_barrier_bps,
+            round_trip_cost_bps + edge_buffer_bps
+        )
+
+    upper =
+        entry_price * exp(barrier_bps / 10000)
+
+    lower =
+        entry_price * exp(-barrier_bps / 10000)
+
+    end_time =
+        entry_record.time + H * interval_ms
+
+    scan subsequent aggregate records in order:
+
+        if price >= upper:
+            label = UP
+            stop scan
+
+        if price <= lower:
+            label = DOWN
+            stop scan
+
+        if transact_time_ms >= end_time:
+            label = NEUTRAL
+            stop scan
+31. Configuration template
+project:
+  name: aggressor_signed_volume_profile
+  version: 1
+
+source:
+  venue: binance
+  market: futures_um
+  symbol: BTCUSDT
+  data_type: aggTrades
+  archive_prefix: "https://data.binance.vision/?prefix=data/futures/um/monthly/aggTrades/BTCUSDT/"
+  expected_min_timestamp_utc: "2021-06-14T06:04:10.000Z"
+  verify_checksums: true
+  preserve_raw_archives: true
+  detect_archive_replacements: true
+
+time:
+  timezone: UTC
+  candle_interval_ms: 300000
+  candle_close_grace_ms: 1000
+  maximum_entry_delay_ms: 10000
+
+ingestion:
+  chunk_rows: 2000000
+  sort_keys:
+    - transact_time_ms
+    - agg_trade_id
+  exact_duplicate_policy: drop_and_log
+  conflicting_duplicate_policy: fail
+  missing_candle_policy: invalidate
+  incomplete_first_candle_policy: invalidate
+  incomplete_last_candle_policy: invalidate
+
+footprint:
+  anchor: candle_open
+  coordinate: log_basis_points
+  number_of_bins: 65
+  range_quantile: 0.995
+  range_rounding_bps: 1.0
+  channels:
+    - normalized_total_quote_volume
+    - normalized_delta_quote_volume
+  clip_overflow_to_edge_buckets: true
+  store_overflow_fractions: true
+  epsilon: 1.0e-12
+
+rolling:
+  minimum_warmup_candles: 128
+  volume_half_life: 64
+  record_count_half_life: 64
+  volatility_short_half_life: 16
+  volatility_long_half_life: 64
+  sigma_floor: 1.0e-7
+
+scalars:
+  features:
+    - volume_surprise
+    - delta_ratio
+    - aggregate_record_count_surprise
+    - return_open_close_scaled
+    - range_scaled
+    - signed_body_to_range
+    - close_location_centered
+    - vwap_offset_scaled
+    - lower_overflow_fraction
+    - upper_overflow_fraction
+    - volatility_ratio_short_long
+    - momentum_4_scaled
+    - momentum_12_scaled
+    - momentum_48_scaled
+    - time_of_day_sin
+    - time_of_day_cos
+  robust_scaling: true
+  clip_min: -8.0
+  clip_max: 8.0
+
+labels:
+  type: volatility_adjusted_triple_barrier
+  class_order:
+    - DOWN
+    - NEUTRAL
+    - UP
+  horizon_candles: 12
+  barrier_multiplier: 1.0
+  edge_buffer_bps: 2.0
+  entry_latency_ms: 500
+  use_trade_path: true
+  tie_breaker:
+    - transact_time_ms
+    - agg_trade_id
+
+costs:
+  fee_entry_bps: REQUIRED
+  fee_exit_bps: REQUIRED
+  half_spread_entry_bps: REQUIRED
+  half_spread_exit_bps: REQUIRED
+  market_impact_entry_bps: REQUIRED
+  market_impact_exit_bps: REQUIRED
+  funding_allowance_bps: REQUIRED
+
+dataset:
+  primary_sequence_length: 32
+  sequence_length_experiments:
+    - 8
+    - 16
+    - 32
+    - 64
+  training_stride: 1
+  reject_sequences_with_invalid_candles: true
+
+splits:
+  strategy: expanding_walk_forward
+  minimum_training_months: 18
+  validation_months: 3
+  step_months: 3
+  final_test_months: 12
+  purge_by_actual_label_end_time: true
+  strict_feature_embargo_candles: 0
+  strict_stress_test_embargo_candles: 31
+
+model:
+  profile_channels: 2
+  price_bins: 65
+  cnn:
+    conv1_out: 16
+    conv1_kernel: 5
+    conv1_stride: 1
+    conv2_out: 32
+    conv2_kernel: 3
+    conv2_stride: 2
+    conv3_out: 64
+    conv3_kernel: 3
+    conv3_stride: 2
+    adaptive_pool_width: 8
+    embedding_size: 64
+    activation: GELU
+    normalization: GroupNorm
+  scalar_encoder:
+    output_size: 16
+  gru:
+    hidden_size: 64
+    layers: 1
+    bidirectional: false
+  latest_token_skip_connection: true
+  head:
+    hidden_size: 64
+    dropout: 0.10
+    output_classes: 3
+
+training:
+  optimizer: AdamW
+  learning_rate: 0.0003
+  weight_decay: 0.0001
+  effective_batch_size: 64
+  maximum_epochs: 50
+  early_stopping_metric: validation_log_loss
+  early_stopping_patience: 7
+  lr_reduce_factor: 0.5
+  lr_reduce_patience: 3
+  gradient_clip_norm: 1.0
+  seeds:
+    - 11
+    - 23
+    - 37
+    - 53
+    - 71
+  mixed_precision: true
+
+calibration:
+  method: temperature_scaling
+  fit_on: validation_only
+
+policy:
+  type: expected_value
+  maximum_open_positions: 1
+  allow_pyramiding: false
+  allow_reversal_while_open: false
+  minimum_ev_bps: VALIDATION_SELECTED
+
+backtest:
+  position_sizing: constant_notional
+  include_fees: true
+  include_spread: true
+  include_market_impact: true
+  include_latency: true
+  include_funding: true
+  cost_scenarios:
+    - low
+    - base
+    - stress
+
+monitoring:
+  track_overflow_rate: true
+  track_feature_drift: true
+  track_probability_drift: true
+  track_calibration: true
+  track_execution_slippage: true
+32. Research experiment matrix
+Phase A: Label and pipeline sanity
+Candle interval:
+    5 minutes
+
+Horizon:
+    12 candles
+
+Barrier multiplier:
+    1.0
+
+Sequence:
+    not applicable
+
+Output:
+    label distribution
+    barrier distribution
+    average time to hit
+    upper/lower symmetry
+    class frequency by year
+Phase B: Baselines
+1. Majority class
+2. Always neutral
+3. Logistic regression on scalars
+4. Logistic regression on flattened latest footprint
+5. MLP on latest footprint
+6. One-candle CNN
+Phase C: Main temporal models
+CNN-GRU T=8
+CNN-GRU T=16
+CNN-GRU T=32
+CNN-GRU T=64
+Phase D: Representation ablations
+Total + delta
+Buy + sell
+Delta only
+Total only
+With and without time-of-day
+With and without overflow
+Phase E: Label ablations
+
+Predefine before running:
+
+H in:
+    6, 12, 24
+
+barrier multiplier in:
+    0.75, 1.0, 1.25
+
+This creates nine label specifications.
+
+Do not expand the search after viewing final-test results.
+
+Phase F: Cost and latency stress tests
+Latency:
+    100, 250, 500, 1000 ms
+
+Cost:
+    low, base, stress
+
+The model should not be considered robust if its entire edge disappears under a small, plausible increase in execution costs.
+
+33. Live-inference parity
+
+Binance’s real-time aggregate trade stream uses the same core concepts: aggregate trade ID, price, quantity, first and last trade IDs, trade time, and buyer-maker indicator, with same-price/same-taking-side aggregation over approximately 100 milliseconds. Live ingestion should therefore use the same price, quantity, trade time, and buyer-maker interpretation as the historical pipeline. Live candle state
+
+Maintain:
+
+Current candle start/end
+Open
+High
+Low
+Close
+Buy and sell quote notional
+Per-trade relative bps
+Aggregate-record count
+VWAP numerator and denominator
+33.2 Event ordering
+
+Order live events by:
+
+trade time
+aggregate trade ID
+
+Deduplicate by aggregate trade ID.
+
+33.3 Candle finalization
+
+At scheduled candle end:
+
+Wait candle_close_grace_ms
+Finalize only closed candle
+Calculate profile
+Calculate scalar features
+Update rolling state
+Append candle token
+Run inference
+
+Historical labeling and backtesting must include the same candle-close grace period used live.
+
+33.4 Late event policy
+If an event arrives before candle finalization:
+    include it in the correct candle
+
+If an event arrives after finalization:
+    record late-event incident
+    do not silently rewrite a signal already sent
+
+A high late-event rate is a data-quality alert.
+
+33.5 Live model state
+
+Keep the latest:
+
+T profile tensors
+T scalar vectors
+EWMA states
+Last close
+Required momentum history
+Feature-transform configuration
+Probability-calibration object
+34. Monitoring
+34.1 Data monitoring
+
+Track:
+
+Event rate
+Duplicate rate
+Late-event rate
+Missing candle rate
+Invalid-row rate
+Timestamp lag
+Aggregate-ID discontinuities
+34.2 Feature monitoring
+
+Track live versus training distributions:
+
+Volume surprise
+Delta ratio
+Range scaled
+Volatility ratio
+Overflow fractions
+Profile sparsity
+Profile entropy
+Scalar clipping frequency
+34.3 Grid-drift monitoring
+
+Track:
+
+Percentage of candles with any overflow
+Mean overflow-volume fraction
+95th percentile overflow-volume fraction
+Upper versus lower overflow asymmetry
+
+Example retraining warning:
+
+Overflow behavior remains materially above its
+training distribution for a sustained period.
+
+Do not dynamically change R inside an active model.
+
+Changing R changes feature meaning and requires a new model version.
+
+34.4 Prediction monitoring
+
+Track:
+
+Average p_down
+Average p_neutral
+Average p_up
+Prediction entropy
+Fraction of signals producing trades
+Calibration by confidence bucket
+Long/short imbalance
+34.5 Execution monitoring
+
+Track:
+
+Predicted entry reference
+Actual fill
+Observed entry slippage
+Predicted exit reference
+Actual exit
+Observed exit slippage
+Round-trip fees
+Funding paid or received
+Latency distribution
+Rejected orders
+Partial fills
+35. Engineering acceptance criteria
+
+The data and feature pipeline is accepted only when:
+
+All archive checksums pass.
+
+The actual minimum timestamp is reported.
+
+Incomplete first and last candles are excluded.
+
+Normalized data is deterministic across reruns.
+
+Exact duplicates are handled deterministically.
+
+Conflicting duplicates cause failure.
+
+Candle reconstruction invariants pass.
+
+Footprint invariants pass.
+
+Prefix-invariance tests pass.
+
+Split leakage tests pass.
+
+Feature transforms contain training-only metadata.
+
+Every dataset row can be traced back to raw archive checksums.
+
+Offline and live feature implementations pass parity tests.
+36. Research acceptance criteria
+
+The model is not approved merely because one backtest is profitable.
+
+Minimum research gate:
+
+1. It outperforms the majority-class and scalar-only baselines
+   on median walk-forward validation log loss.
+
+2. It improves probability calibration after temperature scaling.
+
+3. Performance is not driven by one random seed.
+
+4. Performance is not driven by one validation fold.
+
+5. At least the majority of validation folds are profitable
+   after base transaction costs.
+
+6. Results remain acceptable under a cost or latency stress test.
+
+7. Both long and short behavior are reported separately.
+
+8. The final test is evaluated only after all decisions are frozen.
+
+9. Final-test results include all fees, spread allowance,
+   slippage, latency, and funding assumptions.
+
+10. A paper-trading period is completed before real-capital use.
+37. Recommended implementation phases
+Phase 1: Source ingestion
+
+Deliverables:
+
+Downloader
+Checksum verification
+Archive manifest
+CSV parser
+Normalized Parquet output
+Earliest/latest timestamp report
+Duplicate and continuity report
+Phase 2: Candle and trade enrichment
+
+Deliverables:
+
+5-minute candle builder
+Aggressor-side classification
+Quote-notional calculation
+Relative-bps calculation
+VWAP
+Candle data-quality report
+Phase 3: Footprints and scalar features
+
+Deliverables:
+
+Fold-specific R calibration
+65-bin footprint builder
+Overflow calculations
+Causal rolling state
+Scalar-feature table
+Prefix-invariance tests
+Feature visualization
+
+Required diagnostic charts:
+
+Volume-shape heatmap
+Delta-shape heatmap
+Overflow over time
+Volume-surprise distribution
+Delta-ratio distribution
+R and excursion distribution
+Phase 4: Labels and folds
+
+Deliverables:
+
+Triple-barrier labels
+Entry-latency simulation
+Actual trade-path barrier ordering
+Purged walk-forward folds
+Label-distribution report
+Split-leakage tests
+Phase 5: Baselines
+
+Deliverables:
+
+No-skill baselines
+Logistic regression
+One-candle MLP
+One-candle CNN
+Common evaluation report
+Phase 6: CNN-GRU
+
+Deliverables:
+
+T=8 model
+T=16 model
+T=32 model
+T=64 model
+Five seeds per configuration
+Calibration
+Fold comparison
+Phase 7: Backtester
+
+Deliverables:
+
+Long/short execution logic
+Cost scenarios
+Latency scenarios
+Funding integration
+Trade ledger
+Equity curve
+Drawdown report
+Regime analysis
+Phase 8: Frozen final test
+
+Before running:
+
+Freeze:
+    feature specification
+    label specification
+    sequence length
+    model architecture
+    training settings
+    probability calibration
+    trading policy
+    cost model
+
+Then run the final test once.
+
+Phase 9: Paper trading
+
+Deliverables:
+
+Live aggregate-trade collector
+Live candle builder
+Offline/live feature-parity tests
+Model-serving process
+Paper-order simulator
+Live monitoring dashboard
+Daily reconciliation report
+38. Important implementation decisions that must not be made silently
+
+The following must live in configuration and experiment metadata:
+
+Candle interval
+Sequence length
+Number of price bins
+Price-grid range quantile
+Rolling half-lives
+Scalar-feature set
+Label horizon
+Barrier multiplier
+Cost assumptions
+Latency assumption
+Candle-close grace period
+Class weighting
+Probability-calibration method
+Policy threshold
+Position-sizing rule
+Walk-forward dates
+Final-test dates
+
+Any change to one of these creates a new experiment version.
+
+39. Initial recommended Version 1 settings
+Instrument:
+    BTCUSDT USD-M perpetual
+
+Source:
+    Monthly Binance futures UM aggTrades
+
+Candle:
+    5 minutes
+
+Grid:
+    65 bins
+    log basis points from candle open
+    R from training 99.5th percentile
+
+Channels:
+    normalized total quote volume
+    normalized delta quote volume
+
+Scalars:
+    16 features defined above
+
+Sequence:
+    32 candles
+
+Sequence experiments:
+    8, 16, 32, 64
+
+CNN:
+    location-preserving
+    output embedding 64
+
+GRU:
+    one layer
+    hidden size 64
+
+Recency:
+    final GRU state
+    plus direct latest-candle token
+
+Target:
+    volatility-adjusted triple barrier
+
+Initial horizon:
+    12 candles
+
+Initial barrier multiplier:
+    1.0
+
+Entry:
+    first aggregate record after:
+        candle close
+        plus close grace
+        plus configured latency
+
+Training:
+    AdamW
+    learning rate 0.0003
+    effective batch size 64
+    five seeds
+
+Validation:
+    expanding walk-forward
+    three-month validation windows
+    actual target-interval purging
+
+Final test:
+    latest 12 complete months
+    untouched until system is frozen
+
+Trading:
+    calibrated probability expected value
+    one open position maximum
+    no pyramiding
+    constant notional for model evaluation
+40. Final system definition
+
+The completed Version 1 system is:
+
+Validated Binance BTCUSDT USD-M aggTrades
+    ->
+Deterministic 5-minute candle reconstruction
+    ->
+Open-relative log-basis-point trade coordinates
+    ->
+65-bin signed volume footprints
+    ->
+Causal regime and candle scalar features
+    ->
+32-candle profile sequence
+    ->
+Location-preserving 1D CNN per candle
+    ->
+Scalar-feature fusion
+    ->
+One-layer GRU
+    ->
+Latest-candle skip connection
+    ->
+Calibrated DOWN / NEUTRAL / UP probabilities
+    ->
+Expected-value trading policy
+    ->
+Latency-, fee-, spread-, slippage-, and funding-aware backtest
+    ->
+Purged walk-forward evaluation
+    ->
+Single-use final holdout
+    ->
+Paper trading
+END ENGINEERING SPECIFICATION
